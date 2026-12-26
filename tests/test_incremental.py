@@ -45,8 +45,8 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 from sarvey.ifg_network import IfgNetwork, SmallTemporalBaselinesNetwork
-from sarvey.incremental import FLAG_JUMP, FLAG_NO_DATA, IncrementalUpdate, findDegradedPoints, \
-    selectReferencePoints
+from sarvey.incremental import FLAG_JUMP, FLAG_NO_DATA, IncrementalUpdate, findDegradedPoints, fitLinearModel, \
+    readVelocityCorrection, selectReferencePoints
 
 WAVELENGTH = 0.0555
 FACTOR = 4 * np.pi / WAVELENGTH
@@ -218,8 +218,7 @@ class TestIncremental(unittest.TestCase):
             assert len(accepted) == NUM_NEW
             error = np.stack([self.getError(ts, NUM_BASE + i) for i in range(NUM_NEW)])
             bias[max_deviation] = abs(error[:, near].mean())
-        # excluded in the first two images, and not used anymore afterwards
-        assert accepted[0]["num_aps_outliers"] >= 3 and accepted[2]["num_aps_degraded"] >= 3
+        assert accepted[0]["num_aps_outliers"] >= 3
         assert bias[2.5] < 0.1 and bias[2.5] < 0.5 * bias[0]
 
     def testDegradedInHistory(self):
@@ -233,10 +232,29 @@ class TestIncremental(unittest.TestCase):
         assert degraded[self.stable[7]] and degraded.sum() < 5
 
     def testFindDegradedPoints(self):
-        """Two out of three consecutive images."""
-        outlier = np.array([[0, 1, 0, 0, 1], [0, 1, 0, 1, 0], [1, 1, 0, 0, 0], [0, 0, 0, 0, 1], [0, 0, 0, 1, 1]]) > 0
-        np.testing.assert_array_equal(findDegradedPoints(outlier=outlier), [False, True, True, False, True])
+        """Three out of five consecutive images with the same sign."""
+        outlier = np.array([[1, 1, 0, 0, 0, 1], [0, 1, 0, 1, 1, 0], [-1, 0, -1, 0, -1, 0], [1, -1, 1, -1, 0, 0]])
+        np.testing.assert_array_equal(findDegradedPoints(outlier=outlier), [False, True, True, False])
         assert not findDegradedPoints(outlier=outlier[:, :1]).any()
+
+    def testVelocityCorrection(self):
+        """A smooth change of the velocity is assigned to the APS and has to be returned to the velocity."""
+        x = (self.coord_xy[:, 1] - SHAPE[1] / 2) / SHAPE[1]
+        ramp = 3.0 * (np.arange(SHAPE[1]) - SHAPE[1] / 2) / SHAPE[1]  # rad, permanent change in the new images
+        self.phase[NUM_BASE:] += ramp
+        self.writeSlc(self.phase)
+        before = self.ts.astype(np.float32)
+        ts = self.update()[0]
+        np.testing.assert_array_equal(ts[:, :NUM_BASE], before)
+        file = join(self.out, "update", "latest", "p2_coh80_ts.h5")
+        correction = readVelocityCorrection(file_path=file)
+        with h5py.File(join(self.out, "update", "latest", "update_state.h5"), 'r') as f:
+            vel = f["velocity"][:]
+        truth = np.zeros((self.point_id.size, NUM_BASE + NUM_NEW))
+        truth[:, NUM_BASE:] = 3.0 * x[:, np.newaxis]
+        truth = fitLinearModel(phase_ts=self.truth + truth, tbase=self.tbase, pbase=self.pbase)[:, 0] / FACTOR
+        assert abs(np.polyfit(x, vel - correction - truth, 1)[0]) > 2 * abs(np.polyfit(x, vel - truth, 1)[0])
+        assert readVelocityCorrection(file_path=join(self.out, "p2_coh80_ts.h5")) is None
 
     def testJumpInHistory(self):
         """Points with an unwrapping error in the past stay on their level."""

@@ -36,7 +36,7 @@ import time
 from contextlib import contextmanager
 from glob import glob
 from logging import Logger
-from os.path import exists, join
+from os.path import basename, dirname, exists, join
 from typing import Optional
 
 import h5py
@@ -134,8 +134,8 @@ def fitLinearModel(*, phase_ts: np.ndarray, tbase: np.ndarray, pbase: np.ndarray
     return np.matmul(phase_ts, np.linalg.pinv(design_mat).T)
 
 
-def selectApsPoints(*, values: np.ndarray, coord_utm: np.ndarray, mask_stable: np.ndarray, valid: np.ndarray,
-                    max_deviation: float = 2.5, num_neighbours: int = 30, max_dist: float = 250.0):
+def checkStablePoints(*, values: np.ndarray, coord_utm: np.ndarray, mask_stable: np.ndarray, valid: np.ndarray,
+                      max_deviation: float = 2.5, num_neighbours: int = 30, max_dist: float = 250.0):
     """Protect the APS of the new image against first-order points which degraded after the finished processing.
 
     The stable points were selected from the previous images. If one of them changes later, its error is spread to all
@@ -161,38 +161,103 @@ def selectApsPoints(*, values: np.ndarray, coord_utm: np.ndarray, mask_stable: n
 
     Returns
     -------
-    mask: np.ndarray
-        points to use for the estimation of the APS
+    outlier: np.ndarray
+        sign of the deviation for stable points to be excluded, zero for all other points
     """
-    mask = mask_stable & valid
-    if max_deviation == 0 or not mask.any():
-        return mask
+    outlier = np.zeros(mask_stable.shape, dtype=np.int8)
+    idx = np.where(mask_stable & valid)[0]
+    if max_deviation == 0 or idx.size == 0:
+        return outlier
 
-    idx = np.where(mask)[0]
     idx_valid = np.where(valid)[0]
     dist, neighbours = KDTree(coord_utm[idx_valid]).query(coord_utm[idx], k=min(num_neighbours, idx_valid.size))
     neighbour_values = values[idx_valid][neighbours]
     neighbour_values[dist > max_dist] = np.nan  # the point itself always remains
     diff = values[idx] - np.nanmedian(neighbour_values, axis=1)
-    mask[idx] = np.abs(diff - np.median(diff)) <= max(max_deviation * nmad(diff), 0.3)
-    return mask
+    diff -= np.median(diff)
+    outlier[idx] = np.where(np.abs(diff) > max(max_deviation * nmad(diff), 0.3), np.sign(diff), 0)
+    return outlier
 
 
 def findDegradedPoints(*, outlier: np.ndarray):
-    """Find points which were excluded in at least two out of three consecutive images.
+    """Find points which deviate in the same direction in at least three out of five consecutive images.
 
     Parameters
     ----------
     outlier: np.ndarray
-        True for excluded stable points in chronological order (size: num_points x num_images)
+        sign of the deviation of excluded stable points in chronological order (size: num_points x num_images)
 
     Returns
     -------
     degraded: np.ndarray
         mask of points which should not be used for the APS anymore
     """
-    count = np.cumsum(np.pad(outlier.astype(np.int32), ((0, 0), (3, 0))), axis=1)
-    return (count[:, 3:] - count[:, :-3] >= 2).any(axis=1)
+    degraded = np.zeros((outlier.shape[0],), dtype=np.bool_)
+    for sign in (-1, 1):
+        count = np.cumsum(np.pad((outlier == sign).astype(np.int32), ((0, 0), (5, 0))), axis=1)
+        degraded |= (count[:, 5:] - count[:, :-5] >= 3).any(axis=1)
+    return degraded
+
+
+def computeVelocity(*, phase_ts: np.ndarray, aps: np.ndarray, tbase: np.ndarray, pbase: np.ndarray,
+                    num_base_images: int, mask_ref: np.ndarray, wavelength: float):
+    """Compute the velocity including the change of the velocity which was assigned to the APS of new images.
+
+    The APS of a new image is estimated from the deviation from the previous velocity. Hence, it absorbs a smooth
+    change of the velocity, which would be part of the velocity if all images were processed together. The trend of
+    the APS that arises from the new images is therefore added to the velocity. The time series remains unchanged.
+
+    Parameters
+    ----------
+    phase_ts: np.ndarray
+        displacement phase time series (size: num_points x num_images)
+    aps: np.ndarray
+        APS (size: num_points x num_images)
+    tbase: np.ndarray
+        temporal baselines in [years]
+    pbase: np.ndarray
+        perpendicular baselines in [m]
+    num_base_images: int
+        number of images of the finished processing
+    mask_ref: np.ndarray
+        points which define the spatial reference
+    wavelength: float
+        wavelength in [m]
+
+    Returns
+    -------
+    vel: np.ndarray
+        corrected velocity in [m/year], same sign convention as in sarvey_export
+    vel_correction: np.ndarray
+        difference to the velocity derived from the time series in [m/year]
+    """
+    end = num_base_images
+    correction = (fitLinearModel(phase_ts=aps, tbase=tbase, pbase=pbase)[:, 0]
+                  - fitLinearModel(phase_ts=aps[:, :end], tbase=tbase[:end], pbase=pbase[:end])[:, 0])
+    correction -= np.mean(correction[mask_ref])
+    vel = fitLinearModel(phase_ts=phase_ts, tbase=tbase, pbase=pbase)[:, 0] + correction
+    factor = wavelength / (4 * np.pi)
+    return (vel * factor).astype(np.float32), (correction * factor).astype(np.float32)
+
+
+def readVelocityCorrection(*, file_path: str):
+    """Read the velocity correction which belongs to a time series created by sarvey_update.
+
+    Parameters
+    ----------
+    file_path: str
+        path to the time series
+
+    Returns
+    -------
+    vel_correction: np.ndarray
+        velocity correction in [m/year]. None, if the file was not created by sarvey_update.
+    """
+    state_path = join(dirname(file_path), "update_state.h5")
+    if not basename(file_path).endswith("_ts.h5") or not exists(state_path):
+        return None
+    with h5py.File(state_path, 'r') as f:
+        return f["vel_correction"][:]
 
 
 def checkPreviousImages(*, phase: np.ndarray, tbase: np.ndarray, pbase: np.ndarray, coord_utm: np.ndarray,
@@ -212,22 +277,21 @@ def checkPreviousImages(*, phase: np.ndarray, tbase: np.ndarray, pbase: np.ndarr
     mask_stable: np.ndarray
         points selected for the estimation of the APS
     max_deviation: float
-        see selectApsPoints
+        see checkStablePoints
     num_check: int
         number of latest images to check
 
     Returns
     -------
     outlier: np.ndarray
-        True for stable points which deviate from their neighbours (size: num_points x num_check)
+        sign of the deviation of stable points to be excluded (size: num_points x num_check)
     """
     param = fitLinearModel(phase_ts=phase, tbase=tbase, pbase=pbase)
     design_mat = np.stack([tbase, pbase, np.ones_like(tbase)])[:, -num_check:]
     residual = phase[:, -num_check:] - np.matmul(param, design_mat)
     valid = np.ones(mask_stable.shape, dtype=np.bool_)
-    return np.stack([mask_stable & ~selectApsPoints(values=values, coord_utm=coord_utm, mask_stable=mask_stable,
-                                                    valid=valid, max_deviation=max_deviation)
-                     for values in residual.T], axis=1)
+    return np.stack([checkStablePoints(values=values, coord_utm=coord_utm, mask_stable=mask_stable, valid=valid,
+                                       max_deviation=max_deviation) for values in residual.T], axis=1)
 
 
 def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.ndarray, tbase: np.ndarray,
@@ -280,7 +344,7 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
     num_recent: int
         number of latest images from which the current deviation from the linear model is derived
     aps_max_deviation: float
-        exclusion of stable points from the APS estimation, see selectApsPoints
+        exclusion of stable points from the APS estimation, see checkStablePoints
     logger: Logger
         Logging handler.
 
@@ -297,7 +361,7 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
     aps_valid: bool
         False if the APS estimation failed
     aps_outlier: np.ndarray
-        stable points excluded from the APS estimation in this image
+        sign of the deviation of stable points excluded from the APS estimation in this image
     """
     num_points = phase.shape[0]
     valid = np.isfinite(phase)
@@ -327,15 +391,15 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
 
     aps_new = np.zeros((num_points,), dtype=np.float32)
     aps_valid = True
-    aps_outlier = np.zeros((num_points,), dtype=np.bool_)
+    aps_outlier = np.zeros((num_points,), dtype=np.int8)
     if apply_aps_filtering:
         unw_res = unwrapInSpace(wr_res)
         aps_input = unw_res + recent  # deviation from the linear model like in the filtering step
         if not use_moving_points:
             aps_input += linear - aps_first
-        mask = selectApsPoints(values=aps_input, coord_utm=coord_utm, mask_stable=mask_stable, valid=valid,
-                               max_deviation=aps_max_deviation)
-        aps_outlier = mask_stable & valid & ~mask
+        aps_outlier = checkStablePoints(values=aps_input, coord_utm=coord_utm, mask_stable=mask_stable, valid=valid,
+                                        max_deviation=aps_max_deviation)
+        mask = mask_stable & valid & (aps_outlier == 0)
         aps_input = aps_input[mask]
         aps_input = (aps_input - np.median(aps_input))[:, np.newaxis].astype(np.float32)
 
@@ -489,7 +553,7 @@ class IncrementalUpdate:
         max_invalid_fraction: float
             maximum fraction of points with missing data
         aps_max_deviation: float
-            exclusion of stable points from the APS estimation, see selectApsPoints
+            exclusion of stable points from the APS estimation, see checkStablePoints
         logger: Logger
             Logging handler.
         """
@@ -688,7 +752,7 @@ class IncrementalUpdate:
         valid = flag & FLAG_NO_DATA == 0
         report.update(noise=nmad(residual[valid]), jump_fraction=float(np.mean(flag & FLAG_JUMP > 0)),
                       anchor_fraction=float(np.mean(flag & FLAG_ANCHOR > 0)), aps_std=float(np.std(aps_new)),
-                      num_aps_points=int(np.sum(mask_aps)), num_aps_outliers=int(np.sum(aps_outlier)),
+                      num_aps_points=int(np.sum(mask_aps)), num_aps_outliers=int(np.sum(aps_outlier != 0)),
                       num_aps_degraded=int(np.sum(state["mask_stable"] & ~mask_aps)))
         if report["num_aps_points"] < 0.7 * np.sum(state["mask_stable"]):
             self.logger.warning(msg=f"Only {report['num_aps_points']} of {np.sum(state['mask_stable'])} stable points "
@@ -717,6 +781,10 @@ class IncrementalUpdate:
         state["flag"] = np.column_stack([state["flag"], flag])
         state["residual"] = np.column_stack([state["residual"], residual])
         state["aps_outlier"] = np.column_stack([state["aps_outlier"], aps_outlier])
+        state["velocity"], state["vel_correction"] = computeVelocity(
+            phase_ts=point_obj.phase, aps=state["aps"], tbase=net.tbase, pbase=net.pbase,
+            num_base_images=state["num_base_images"], mask_ref=state["mask_ref"], wavelength=point_obj.wavelength)
+        report["vel_correction_std"] = float(np.std(state["vel_correction"]))
 
         report["seconds"] = round(time.time() - start_time, 1)
         self.writeProduct(point_obj=point_obj, state=state, report=report)
@@ -756,7 +824,8 @@ class IncrementalUpdate:
 
         with h5py.File(join(tmp_path, "update_state.h5"), 'w') as f:
             f.attrs["num_base_images"] = state["num_base_images"]
-            for key in ("mask_stable", "mask_ref", "mask_pl", "flag", "residual", "aps_outlier"):
+            for key in ("mask_stable", "mask_ref", "mask_pl", "flag", "residual", "aps_outlier", "velocity",
+                        "vel_correction"):
                 f.create_dataset(key, data=state[key])
         with open(join(tmp_path, "report.json"), 'w') as f:
             json.dump(report, f, indent=2)

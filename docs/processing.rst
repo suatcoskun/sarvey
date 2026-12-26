@@ -344,7 +344,7 @@ For each new image, the following steps are applied:
 
 1. The phase is connected to the time series by phase differences to the latest images (**--num_anchors**) of the same input stack. Hence, `slcStack.h5` and `phase_series.h5` may contain only a few images, but at least one image must already be part of the time series. The perpendicular baselines are adjusted to the existing network.
 2. The displacement predicted from velocity, DEM error and the median deviation of the latest five images is subtracted. The residuals are unwrapped in space.
-3. The APS is interpolated from the stable first-order points selected in step 3, and subtracted. Stable points which deviate from the median of their neighbours in the new image are excluded (**--aps_max_deviation**). A stable point excluded in two out of three consecutive images is not used anymore until the next full processing. The latest ten images of the finished processing are checked in the same way. The remaining residuals are unwrapped in space again.
+3. The APS is interpolated from the stable first-order points selected in step 3, and subtracted. Stable points which deviate from the median of their neighbours in the new image are excluded (**--aps_max_deviation**). A stable point which deviates in the same direction in three out of five consecutive images is not used anymore until the next full processing. The latest ten images of the finished processing are checked in the same way. The remaining residuals are unwrapped in space again.
 4. The spatial reference is the same set of points as in step 4.
 
 The image is rejected if the residuals are too noisy, if too many points differ by more than half a cycle from the prediction, if too many points have no data, or if the APS estimation failed.
@@ -353,6 +353,11 @@ Each accepted image creates the directory `update/<date>_<id>` in the output pat
 The results of steps 0 to 4 are not modified, and `update/latest` links to the latest accepted product.
 The `<id>` identifies the results of steps 0 to 4. After running these steps again, the update starts from the new results.
 `update_state.h5` contains a quality flag for each point and appended image (sum of 1: difference to the prediction larger than half a cycle, 2: no data, prediction is stored, 4: contradicting phase differences to the latest images).
+
+**Velocity:** The APS of a new image is estimated from the deviation from the previous velocity, and absorbs smooth changes of the velocity.
+The trend of the APS that arises from the new images is therefore added to the velocity (`velocity` and `vel_correction` in `update_state.h5`).
+The time series itself is not corrected, because previous values are never changed. Hence, a velocity which is computed from the time series differs from the given velocity until the next full processing.
+`sarvey_export` writes the corrected velocity to `velocity`, and the velocity of the time series to `vel_ts`. `sarvey_plot` shows the velocity of the time series.
 
 Points which become coherent later are not added, and a displacement of more than a quarter of the wavelength between two images relative to the surrounding points cannot be resolved.
 Therefore, run the full processing in regular intervals, e.g. after 15 new images.

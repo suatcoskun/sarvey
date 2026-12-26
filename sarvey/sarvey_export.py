@@ -50,6 +50,7 @@ from sarvey.console import showLogoSARvey
 from sarvey.objects import Points
 import sarvey.utils as ut
 from sarvey.geolocation import calculateGeolocationCorrection
+from sarvey.incremental import readVelocityCorrection
 
 
 warnings.filterwarnings("ignore", category=ShapelyDeprecationWarning)
@@ -82,6 +83,11 @@ def exportDataToGisFormat(*, file_path: str, output_path: str, input_path: str,
     # todo: add option to mask the output to e.g. linear infrastructures or other AOI
 
     vel, demerr, _, coherence, omega, _ = ut.estimateParameters(obj=point_obj, ifg_space=False)
+
+    vel_correction = readVelocityCorrection(file_path=file_path)
+    if vel_correction is not None:
+        logger.info("Correct velocity for the trend assigned to the APS by sarvey_update. The time series is not "
+                    "corrected. Hence, its velocity ('vel_ts') differs from 'velocity'.")
 
     stc = ut.spatiotemporalConsistency(coord_utm=point_obj.coord_utm, phase=point_obj.phase,
                                        wavelength=point_obj.wavelength)
@@ -145,6 +151,10 @@ def exportDataToGisFormat(*, file_path: str, output_path: str, input_path: str,
     df_points.insert(4, 'st_consistency', stc * 1000)  # in [mm]
     df_points.insert(5, 'dem_error', demerr)  # in [m]
     df_points.insert(6, 'dem', point_obj.height)  # in [m]
+
+    if vel_correction is not None:
+        df_points["velocity"] = (vel + vel_correction) * 1000  # in [mm]
+        df_points.insert(2, 'vel_ts', vel * 1000)  # in [mm]
 
     df_points.columns = [col[:10] for col in df_points.columns]
 
