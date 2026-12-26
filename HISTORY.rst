@@ -10,7 +10,7 @@ Future version (released soon)
 * Improve speed of the interferogram network inversion by applying one pseudo-inverse to all points.
 * Improve speed of step 4 densification (temporal unwrapping search, selection of points, waiting time).
 * Avoid blocking BLAS threads in the parallel processes of the densification.
-* Fix integer overflow for more than 32767 points or arcs in parallel processing.
+* Fix integer overflows for more than 32767 points or arcs, also in the progress bars with NumPy 2.
 
 1.1.0 (2024-11-06)
 ------------------

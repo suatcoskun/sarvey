@@ -31,10 +31,14 @@
 
 import logging
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from scipy.sparse.linalg import lsqr
+from scipy.spatial import KDTree
 
+from sarvey.densification import densificationInitializer, launchDensifyNetworkConsistencyCheck
 from sarvey.ifg_network import IfgNetwork
 from sarvey.unwrapping import findOptimum
 from sarvey.utils import invertIfgNetwork, splitDatasetForParallelProcessing
@@ -84,6 +88,22 @@ class TestDensification(unittest.TestCase):
         """More than 32767 samples must not overflow."""
         idx = splitDatasetForParallelProcessing(num_samples=100001, num_cores=2)
         np.testing.assert_array_equal(np.concatenate(idx), np.arange(100001))
+
+    def testDensification_manyPointsPerCore(self):
+        """More than 32767 points in one process must not overflow the progress counter."""
+        num_points = 32800
+        ifg_net_obj = SimpleNamespace(num_ifgs=2, pbase_ifg=np.ones(2), tbase_ifg=np.ones(2))
+        point2_obj = SimpleNamespace(
+            ifg_net_obj=ifg_net_obj, wavelength=0.055, phase=np.zeros((num_points, 2)),
+            coord_utm=self.rng.random((num_points, 2)), slant_range=np.full(num_points, 8e5),
+            loc_inc=np.full(num_points, 0.6)
+        )
+        densificationInitializer(tree_p1=KDTree(self.rng.random((5, 2))), point2_obj=point2_obj,
+                                 demod_phase1=np.zeros((5, 2)))
+        with patch("sarvey.densification.oneDimSearchTemporalCoherence", return_value=(1., 2., 0.5)):
+            gamma = launchDensifyNetworkConsistencyCheck(
+                (np.arange(num_points), num_points, 3, 2000, 0.1, 100, 10))[3]
+        assert (gamma == 0.5).all()
 
     def testFindOptimum_severalArcs(self):
         """Averaging the arcs first yields the same coherence as using all residuals."""
