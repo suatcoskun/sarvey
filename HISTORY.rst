@@ -7,6 +7,10 @@ Future version (released soon)
 ------------------------------
 
 * Create the background map and coordinates file each run of step 0.
+* Improve speed of the interferogram network inversion by applying one pseudo-inverse to all points.
+* Improve speed of step 4 densification (temporal unwrapping search, selection of points, waiting time).
+* Avoid blocking BLAS threads in the parallel processes of the densification.
+* Fix integer overflow for more than 32767 points or arcs in parallel processing.
 
 1.1.0 (2024-11-06)
 ------------------

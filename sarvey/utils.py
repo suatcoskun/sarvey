@@ -28,16 +28,12 @@
 # with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """Utils module for SARvey."""
-import multiprocessing
 import time
 from os.path import exists, join
 
 import numpy as np
-from scipy.sparse.linalg import lsqr
 from typing import Union
 from logging import Logger
-
-from mintpy.utils import ptime
 
 from sarvey.objects import Points, NetworkParameter, Network, BaseStack, AmplitudeImage
 from sarvey.ifg_network import IfgNetwork
@@ -55,7 +51,10 @@ def convertBboxToBlock(*, bbox: tuple):
 
 def invertIfgNetwork(*, phase: np.ndarray, num_points: int, ifg_net_obj: IfgNetwork, num_cores: int, ref_idx: int,
                      logger: Logger):
-    """Wrap the ifg network inversion running in parallel.
+    """Invert the ifg network with unweighted least-squares.
+
+    All points share the same design matrix. Therefore, its pseudo-inverse is computed only once and applied to the
+    points in blocks of bounded size.
 
     Parameters
     ----------
@@ -66,7 +65,7 @@ def invertIfgNetwork(*, phase: np.ndarray, num_points: int, ifg_net_obj: IfgNetw
     ifg_net_obj: IfgNetwork
         instance of class IfgNetwork.
     num_cores: int
-        number of cores to use for multiprocessing.
+        not used anymore, kept for compatibility. The matrix product is parallelized by the BLAS library.
     ref_idx: int
         index of temporal reference date for interferogram network inversion.
     logger: Logger
@@ -83,84 +82,21 @@ def invertIfgNetwork(*, phase: np.ndarray, num_points: int, ifg_net_obj: IfgNetw
     logger.info(msg=msg)
 
     start_time = time.time()
-    design_mat = ifg_net_obj.getDesignMatrix()
+    design_mat = np.delete(arr=ifg_net_obj.getDesignMatrix(), obj=ref_idx, axis=1)  # remove reference date
+    inv_mat = np.linalg.pinv(design_mat).T  # minimum norm solution, if network is not connected
 
-    if num_cores == 1:
-        args = (np.arange(num_points), num_points, phase, design_mat, ifg_net_obj.num_images, ref_idx)
-        idx_range, phase_ts = launchInvertIfgNetwork(parameters=args)
-    else:
-        # use only 10 percent of the cores, because scipy.sparse.linalg.lsqr is already running in parallel
-        num_cores = int(np.floor(num_cores / 10))
-        logger.info(msg="start parallel processing with {} cores.".format(num_cores))
-        pool = multiprocessing.Pool(processes=num_cores)
+    idx = np.ones((ifg_net_obj.num_images,), dtype=np.bool_)
+    idx[ref_idx] = False
+    phase_ts = np.zeros((num_points, ifg_net_obj.num_images), dtype=np.float32)
 
-        phase_ts = np.zeros((num_points, ifg_net_obj.num_images), dtype=np.float32)
-
-        num_cores = num_points if num_cores > num_points else num_cores  # avoids having more samples than cores
-        idx = splitDatasetForParallelProcessing(num_samples=num_points, num_cores=num_cores)
-        args = [(
-            idx_range,
-            idx_range.shape[0],
-            phase[idx_range, :],
-            design_mat,
-            ifg_net_obj.num_images,
-            ref_idx) for idx_range in idx]
-
-        results = pool.map(func=launchInvertIfgNetwork, iterable=args)
-
-        # retrieve results
-        for i, phase_i in results:
-            phase_ts[i, :] = phase_i
+    block_size = 50000  # number of points, limits the memory needed for the float64 copies of the phase
+    for start in range(0, num_points, block_size):
+        stop = min(start + block_size, num_points)
+        phase_ts[start:stop, idx] = np.matmul(phase[start:stop, :], inv_mat)
 
     m, s = divmod(time.time() - start_time, 60)
     logger.debug(msg='time used: {:02.0f} mins {:02.1f} secs.'.format(m, s))
     return phase_ts
-
-
-def launchInvertIfgNetwork(parameters: tuple):
-    """Launch the inversion of the interferogram network in parallel.
-
-    Parameters
-    ----------
-    parameters: tuple
-        parameters for inversion
-
-        Tuple contains:
-            idx_range: np.ndarray
-                range of point indices to be processed
-            num_points: int
-                number of points
-            phase: np.ndarray
-                interferometric phases of the points
-            design_mat: np.ndarray
-                design matrix
-            num_images: int
-                number of images
-            ref_idx: int
-                index of temporal reference date for interferogram network inversion
-
-    Returns
-    -------
-        idx_range: np.ndarray
-            range of indices of the points processed
-        phase_ts: np.ndarray
-            inverted phase time series
-    """
-    # Unpack the parameters
-    (idx_range, num_points, phase, design_mat, num_images, ref_idx) = parameters
-
-    design_mat = np.delete(arr=design_mat, obj=ref_idx, axis=1)  # remove reference date
-    idx = np.ones((num_images,), dtype=np.bool_)
-    idx[ref_idx] = False
-    phase_ts = np.zeros((num_points, num_images), dtype=np.float32)
-
-    prog_bar = ptime.progressBar(maxValue=num_points)
-    for i in range(num_points):
-        phase_ts[i, idx] = lsqr(design_mat, phase[i, :])[0]
-        prog_bar.update(value=i + 1, every=np.ceil(num_points / 100),
-                        suffix='{}/{} points'.format(i + 1, num_points))
-
-    return idx_range, phase_ts
 
 
 def predictPhase(*, obj: [NetworkParameter, Points], vel: np.ndarray = None, demerr: np.ndarray = None,
@@ -529,7 +465,7 @@ def splitDatasetForParallelProcessing(*, num_samples: int, num_cores: int):
     """
     rest = np.mod(num_samples, num_cores)
     avg_num_samples_per_core = int((num_samples - rest) / num_cores)
-    num_samples_per_core = np.zeros((num_cores,), dtype=np.int16)
+    num_samples_per_core = np.zeros((num_cores,), dtype=np.int64)
     num_samples_per_core[:] = avg_num_samples_per_core
     c = rest
     i = 0

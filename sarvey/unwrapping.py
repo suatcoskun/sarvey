@@ -134,14 +134,14 @@ def findOptimum(*, obs_phase: np.ndarray, design_mat: np.ndarray, val_range: np.
     pred_phase = design_mat[:, np.newaxis] * val_range[np.newaxis, :]  # broadcasting
     if len(obs_phase.shape) == 2:
         # step densification
-        res = obs_phase[:, np.newaxis, :] - pred_phase.T
-        res = np.moveaxis(res, 0, 1)
-        res = res.reshape((pred_phase.shape[1], -1))  # combine residuals from all arcs
+        # the predicted phase is the same for all arcs. Hence, average the observations over the arcs only once.
+        mean_obs = np.mean(np.exp(1j * obs_phase.astype(np.float64)), axis=0)
+        gamma = np.abs(np.mean(mean_obs[:, np.newaxis] * np.exp(-1j * pred_phase), axis=0))
     else:
         # step consistency check
         res = obs_phase - pred_phase.T
+        gamma = np.abs(np.mean(np.exp(1j * res), axis=1))
 
-    gamma = np.abs(np.mean(np.exp(1j * res), axis=1))
     max_idx = np.argmax(gamma)
     opt_val = val_range[max_idx]
     return opt_val, gamma[max_idx], pred_phase[:, max_idx]

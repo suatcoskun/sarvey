@@ -33,6 +33,7 @@ import multiprocessing
 import numpy as np
 from scipy.spatial import KDTree
 from logging import Logger
+from threadpoolctl import threadpool_limits
 
 from mintpy.utils import ptime
 
@@ -117,33 +118,35 @@ def launchDensifyNetworkConsistencyCheck(args: tuple):
 
     factor = 4 * np.pi / global_point2_obj.wavelength
 
-    for idx in range(num_points):
-        p2 = idx_range[idx]
-        # nearest points in p1
-        dist, nearest_p1 = global_tree_p1.query([global_point2_obj.coord_utm[p2, 0],
-                                                 global_point2_obj.coord_utm[p2, 1]], k=num_conn_p1)
-        mask = (dist < max_dist_p1) & (dist != 0)
-        mask[:3] = True  # ensure that always at least the three closest points are used
-        nearest_p1 = nearest_p1[mask]
+    # L-BFGS-B calls BLAS for tiny matrices. Several BLAS threads in each of the parallel processes block each other.
+    with threadpool_limits(limits=1, user_api="blas"):
+        for idx in range(num_points):
+            p2 = idx_range[idx]
+            # nearest points in p1
+            dist, nearest_p1 = global_tree_p1.query([global_point2_obj.coord_utm[p2, 0],
+                                                     global_point2_obj.coord_utm[p2, 1]], k=num_conn_p1)
+            mask = (dist < max_dist_p1) & (dist != 0)
+            mask[:3] = True  # ensure that always at least the three closest points are used
+            nearest_p1 = nearest_p1[mask]
 
-        # compute arc observations to nearest points
-        arc_phase_p1 = np.angle(np.exp(1j * global_point2_obj.phase[p2, :]) *
-                                np.conjugate(np.exp(1j * global_demod_phase1[nearest_p1, :])))
+            # compute arc observations to nearest points
+            arc_phase_p1 = np.angle(np.exp(1j * global_point2_obj.phase[p2, :]) *
+                                    np.conjugate(np.exp(1j * global_demod_phase1[nearest_p1, :])))
 
-        design_mat[:, 0] = (factor * global_point2_obj.ifg_net_obj.pbase_ifg
-                            / (global_point2_obj.slant_range[p2] * np.sin(global_point2_obj.loc_inc[p2])))
-        design_mat[:, 1] = factor * global_point2_obj.ifg_net_obj.tbase_ifg
+            design_mat[:, 0] = (factor * global_point2_obj.ifg_net_obj.pbase_ifg
+                                / (global_point2_obj.slant_range[p2] * np.sin(global_point2_obj.loc_inc[p2])))
+            design_mat[:, 1] = factor * global_point2_obj.ifg_net_obj.tbase_ifg
 
-        demerr_p2[idx], vel_p2[idx], gamma_p2[idx] = oneDimSearchTemporalCoherence(
-            demerr_range=demerr_range,
-            vel_range=vel_range,
-            obs_phase=arc_phase_p1,
-            design_mat=design_mat
-        )
+            demerr_p2[idx], vel_p2[idx], gamma_p2[idx] = oneDimSearchTemporalCoherence(
+                demerr_range=demerr_range,
+                vel_range=vel_range,
+                obs_phase=arc_phase_p1,
+                design_mat=design_mat
+            )
 
-        prog_bar.update(counter + 1, every=np.int16(200),
-                        suffix='{}/{} points'.format(counter + 1, num_points))
-        counter += 1
+            prog_bar.update(counter + 1, every=np.int16(200),
+                            suffix='{}/{} points'.format(counter + 1, num_points))
+            counter += 1
 
     return idx_range, demerr_p2, vel_p2, gamma_p2
 
@@ -239,12 +242,7 @@ def densifyNetwork(*, point1_obj: Points, vel_p1: np.ndarray, demerr_p1: np.ndar
                 num_samples
             ) for idx_range in idx]
 
-            results = pool.map_async(launchDensifyNetworkConsistencyCheck, args, chunksize=1)
-            while True:
-                time.sleep(5)
-                if results.ready():
-                    results = results.get()
-                    break
+            results = pool.map(launchDensifyNetworkConsistencyCheck, args, chunksize=1)
             # needed to make coverage work in multiprocessing (not sure what that means. copied from package Arosics).
             pool.close()
             pool.join()
