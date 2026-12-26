@@ -81,6 +81,9 @@ def createParser():
     parser.add_argument("--fix_model", action="store_true", default=False,
                         help="Predict with velocity and DEM error of the finished processing\n"
                              "(default: refit them to the updated time series).")
+    parser.add_argument("--aps_max_deviation", type=float, default=2.5,
+                        help="Exclude stable points from the APS if they deviate more from the median of their\n"
+                             "neighbours, in multiples of the NMAD (default: 2.5, 0: no check).")
     parser.add_argument("--max_noise", type=float, default=1.5,
                         help="Reject image if NMAD of the residuals is larger [rad] (default: 1.5).")
     parser.add_argument("--max_jump_fraction", type=float, default=0.05,
@@ -122,7 +125,8 @@ def main(iargs=None):
         showLogoSARvey(logger=logger, step="Incremental update")
         update_obj = IncrementalUpdate(
             config=config, slc_file=args.slc_stack, phase_series_file=args.phase_series, num_anchors=args.num_anchors,
-            fix_model=args.fix_model, max_noise=args.max_noise, max_jump_fraction=args.max_jump_fraction,
+            fix_model=args.fix_model, aps_max_deviation=args.aps_max_deviation,
+            max_noise=args.max_noise, max_jump_fraction=args.max_jump_fraction,
             max_invalid_fraction=args.max_invalid_fraction, logger=logger)
         accepted, rejected = update_obj.run(dates=args.dates)
         logger.info(msg=f"{len(accepted)} image(s) added, {len(rejected)} rejected.")

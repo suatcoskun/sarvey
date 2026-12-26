@@ -42,7 +42,7 @@ from typing import Optional
 import h5py
 import numpy as np
 from mintpy.utils import readfile
-from scipy.spatial import Delaunay
+from scipy.spatial import Delaunay, KDTree
 
 from sarvey.filtering import estimateAtmosphericPhaseScreen, simpleInterpolation
 from sarvey.ifg_network import IfgNetwork
@@ -134,11 +134,56 @@ def fitLinearModel(*, phase_ts: np.ndarray, tbase: np.ndarray, pbase: np.ndarray
     return np.matmul(phase_ts, np.linalg.pinv(design_mat).T)
 
 
+def selectApsPoints(*, values: np.ndarray, coord_utm: np.ndarray, mask_stable: np.ndarray, valid: np.ndarray,
+                    max_deviation: float = 2.5, num_neighbours: int = 30, max_dist: float = 250.0):
+    """Protect the APS of the new image against first-order points which degraded after the finished processing.
+
+    The stable points were selected from the previous images. If one of them changes later, its error is spread to all
+    surrounding points by the interpolation. Therefore, stable points are excluded if they deviate from the median of
+    the points around them.
+
+    Parameters
+    ----------
+    values: np.ndarray
+        deviation from the linear model in the new image for all points
+    coord_utm: np.ndarray
+        UTM coordinates of all points
+    mask_stable: np.ndarray
+        points selected for the estimation of the APS
+    valid: np.ndarray
+        points with data in the new image
+    max_deviation: float
+        maximum deviation in multiples of the NMAD of all deviations. Zero disables the check.
+    num_neighbours: int
+        maximum number of neighbours, including the point itself
+    max_dist: float
+        maximum distance of the neighbours in [m]
+
+    Returns
+    -------
+    mask: np.ndarray
+        points to use for the estimation of the APS
+    """
+    mask = mask_stable & valid
+    if max_deviation == 0 or not mask.any():
+        return mask
+
+    idx = np.where(mask)[0]
+    idx_valid = np.where(valid)[0]
+    dist, neighbours = KDTree(coord_utm[idx_valid]).query(coord_utm[idx], k=min(num_neighbours, idx_valid.size))
+    neighbour_values = values[idx_valid][neighbours]
+    neighbour_values[dist > max_dist] = np.nan  # the point itself always remains
+    diff = values[idx] - np.nanmedian(neighbour_values, axis=1)
+    mask[idx] = np.abs(diff - np.median(diff)) <= max(max_deviation * nmad(diff), 0.3)
+    return mask
+
+
 def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.ndarray, tbase: np.ndarray,
                      pbase: np.ndarray, tbase_new: float, pbase_new: float, arcs: np.ndarray, coord_utm: np.ndarray,
                      mask_stable: np.ndarray, mask_ref: np.ndarray, apply_aps_filtering: bool = True,
                      use_moving_points: bool = True, interpolation_method: str = "kriging",
                      unwrapping_method: str = "puma", num_model_images: int = None, num_recent: int = 5,
+                     aps_max_deviation: float = 2.5,
                      logger: Logger):
     """Estimate displacement phase and APS of the new image for a fixed set of points.
 
@@ -182,6 +227,8 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
         number of images used to fit velocity and DEM error (default: None, i.e. use all images).
     num_recent: int
         number of latest images from which the current deviation from the linear model is derived
+    aps_max_deviation: float
+        exclusion of stable points from the APS estimation, see selectApsPoints
     logger: Logger
         Logging handler.
 
@@ -197,6 +244,8 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
         quality flags
     aps_valid: bool
         False if the APS estimation failed
+    num_aps_outliers: int
+        number of stable points excluded from the APS estimation
     """
     num_points = phase.shape[0]
     valid = np.isfinite(phase)
@@ -226,12 +275,16 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
 
     aps_new = np.zeros((num_points,), dtype=np.float32)
     aps_valid = True
+    num_aps_outliers = 0
     if apply_aps_filtering:
         unw_res = unwrapInSpace(wr_res)
-        mask = mask_stable & valid
-        aps_input = unw_res[mask] + recent[mask]  # deviation from the linear model like in the filtering step
+        aps_input = unw_res + recent  # deviation from the linear model like in the filtering step
         if not use_moving_points:
-            aps_input += linear[mask] - aps_first[mask]
+            aps_input += linear - aps_first
+        mask = selectApsPoints(values=aps_input, coord_utm=coord_utm, mask_stable=mask_stable, valid=valid,
+                               max_deviation=aps_max_deviation)
+        num_aps_outliers = int(np.sum(mask_stable & valid & ~mask))
+        aps_input = aps_input[mask]
         aps_input = (aps_input - np.median(aps_input))[:, np.newaxis].astype(np.float32)
 
         if interpolation_method == "kriging":
@@ -256,7 +309,8 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
     if not mask.any():
         mask = mask_ref
     phase_new -= np.mean(phase_new[mask])
-    return phase_new.astype(np.float32), aps_new.astype(np.float32), residual.astype(np.float32), flag, aps_valid
+    return (phase_new.astype(np.float32), aps_new.astype(np.float32), residual.astype(np.float32), flag, aps_valid,
+            num_aps_outliers)
 
 
 def selectPhaseLinkingPoints(*, config, path: str, point_id: np.ndarray):
@@ -360,7 +414,7 @@ class IncrementalUpdate:
 
     def __init__(self, *, config, slc_file: str = None, phase_series_file: str = None, num_anchors: int = 10,
                  fix_model: bool = False, max_noise: float = 1.5, max_jump_fraction: float = 0.05,
-                 max_invalid_fraction: float = 0.05, logger: Logger):
+                 max_invalid_fraction: float = 0.05, aps_max_deviation: float = 2.5, logger: Logger):
         """Init.
 
         Parameters
@@ -382,6 +436,8 @@ class IncrementalUpdate:
             maximum fraction of points with residuals larger than pi
         max_invalid_fraction: float
             maximum fraction of points with missing data
+        aps_max_deviation: float
+            exclusion of stable points from the APS estimation, see selectApsPoints
         logger: Logger
             Logging handler.
         """
@@ -391,6 +447,7 @@ class IncrementalUpdate:
         self.update_path = join(self.path, UPDATE_DIR)
         self.num_anchors = num_anchors
         self.fix_model = fix_model
+        self.aps_max_deviation = aps_max_deviation
         self.max_noise = max_noise
         self.max_jump_fraction = max_jump_fraction
         self.max_invalid_fraction = max_invalid_fraction
@@ -558,7 +615,7 @@ class IncrementalUpdate:
         if report["invalid_fraction"] > self.max_invalid_fraction:
             self.reject(report=report, reasons=[f"{report['invalid_fraction']:.1%} of the points have no data"])
 
-        phase_new, aps_new, residual, flag, aps_valid = estimateNewImage(
+        phase_new, aps_new, residual, flag, aps_valid, num_aps_outliers = estimateNewImage(
             phase=phase, phase_ts=point_obj.phase, aps_first=state["aps"][:, 0], tbase=net.tbase, pbase=net.pbase,
             tbase_new=tbase_new, pbase_new=pbase_new, arcs=getDelaunayArcs(coord_xy=point_obj.coord_xy),
             coord_utm=point_obj.coord_utm, mask_stable=state["mask_stable"], mask_ref=state["mask_ref"],
@@ -566,12 +623,14 @@ class IncrementalUpdate:
             use_moving_points=self.config.filtering.use_moving_points,
             interpolation_method=self.config.filtering.interpolation_method,
             unwrapping_method=self.config.general.spatial_unwrapping_method,
-            num_model_images=state["num_base_images"] if self.fix_model else None, logger=self.logger)
+            num_model_images=state["num_base_images"] if self.fix_model else None,
+            aps_max_deviation=self.aps_max_deviation, logger=self.logger)
         flag[(anchor_coherence < 0.7) & (flag & FLAG_NO_DATA == 0)] |= FLAG_ANCHOR
 
         valid = flag & FLAG_NO_DATA == 0
         report.update(noise=nmad(residual[valid]), jump_fraction=float(np.mean(flag & FLAG_JUMP > 0)),
-                      anchor_fraction=float(np.mean(flag & FLAG_ANCHOR > 0)), aps_std=float(np.std(aps_new)))
+                      anchor_fraction=float(np.mean(flag & FLAG_ANCHOR > 0)), aps_std=float(np.std(aps_new)),
+                      num_aps_points=int(np.sum(state["mask_stable"])), num_aps_outliers=num_aps_outliers)
         reasons = list()
         if report["noise"] > self.max_noise:
             reasons.append(f"noise of {report['noise']:.2f} rad")

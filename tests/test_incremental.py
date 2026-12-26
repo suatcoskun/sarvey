@@ -203,6 +203,23 @@ class TestIncremental(unittest.TestCase):
         ts = self.update(fix_model=True, num_anchors=1)[0]
         assert np.std(self.getError(ts, -1)) < 0.5
 
+    def testDegradedStablePoints(self):
+        """Stable points which degrade after the finished processing do not affect their surrounding."""
+        bad = self.stable[[10, 60, 110]]
+        dist = np.sqrt(((self.coord_xy[:, np.newaxis] - self.coord_xy[bad]) ** 2).sum(axis=2)).min(axis=1)
+        near = (dist < 6) & ~np.isin(np.arange(self.point_id.size), bad)
+        self.phase[(slice(NUM_BASE, None),) + tuple(self.coord_xy[bad].T)] += 1.5
+        self.writeSlc(self.phase)
+        bias = dict()
+        for max_deviation in (0, 2.5):
+            shutil.rmtree(join(self.out, "update"), ignore_errors=True)
+            ts, _, accepted, _ = self.update(aps_max_deviation=max_deviation)
+            assert len(accepted) == NUM_NEW
+            error = np.stack([self.getError(ts, NUM_BASE + i) for i in range(NUM_NEW)])
+            bias[max_deviation] = abs(error[:, near].mean())
+        assert accepted[-1]["num_aps_outliers"] >= 3
+        assert bias[2.5] < 0.1 and bias[2.5] < 0.5 * bias[0]
+
     def testJumpInHistory(self):
         """Points with an unwrapping error in the past stay on their level."""
         jump = np.zeros(self.point_id.size)
