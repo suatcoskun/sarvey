@@ -178,6 +178,58 @@ def selectApsPoints(*, values: np.ndarray, coord_utm: np.ndarray, mask_stable: n
     return mask
 
 
+def findDegradedPoints(*, outlier: np.ndarray):
+    """Find points which were excluded in at least two out of three consecutive images.
+
+    Parameters
+    ----------
+    outlier: np.ndarray
+        True for excluded stable points in chronological order (size: num_points x num_images)
+
+    Returns
+    -------
+    degraded: np.ndarray
+        mask of points which should not be used for the APS anymore
+    """
+    count = np.cumsum(np.pad(outlier.astype(np.int32), ((0, 0), (3, 0))), axis=1)
+    return (count[:, 3:] - count[:, :-3] >= 2).any(axis=1)
+
+
+def checkPreviousImages(*, phase: np.ndarray, tbase: np.ndarray, pbase: np.ndarray, coord_utm: np.ndarray,
+                        mask_stable: np.ndarray, max_deviation: float, num_check: int = 10):
+    """Apply the check of the stable points to the latest images of the existing time series.
+
+    Parameters
+    ----------
+    phase: np.ndarray
+        phase time series including APS (size: num_points x num_images)
+    tbase: np.ndarray
+        temporal baselines
+    pbase: np.ndarray
+        perpendicular baselines
+    coord_utm: np.ndarray
+        UTM coordinates of the points
+    mask_stable: np.ndarray
+        points selected for the estimation of the APS
+    max_deviation: float
+        see selectApsPoints
+    num_check: int
+        number of latest images to check
+
+    Returns
+    -------
+    outlier: np.ndarray
+        True for stable points which deviate from their neighbours (size: num_points x num_check)
+    """
+    param = fitLinearModel(phase_ts=phase, tbase=tbase, pbase=pbase)
+    design_mat = np.stack([tbase, pbase, np.ones_like(tbase)])[:, -num_check:]
+    residual = phase[:, -num_check:] - np.matmul(param, design_mat)
+    valid = np.ones(mask_stable.shape, dtype=np.bool_)
+    return np.stack([mask_stable & ~selectApsPoints(values=values, coord_utm=coord_utm, mask_stable=mask_stable,
+                                                    valid=valid, max_deviation=max_deviation)
+                     for values in residual.T], axis=1)
+
+
 def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.ndarray, tbase: np.ndarray,
                      pbase: np.ndarray, tbase_new: float, pbase_new: float, arcs: np.ndarray, coord_utm: np.ndarray,
                      mask_stable: np.ndarray, mask_ref: np.ndarray, apply_aps_filtering: bool = True,
@@ -244,8 +296,8 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
         quality flags
     aps_valid: bool
         False if the APS estimation failed
-    num_aps_outliers: int
-        number of stable points excluded from the APS estimation
+    aps_outlier: np.ndarray
+        stable points excluded from the APS estimation in this image
     """
     num_points = phase.shape[0]
     valid = np.isfinite(phase)
@@ -275,7 +327,7 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
 
     aps_new = np.zeros((num_points,), dtype=np.float32)
     aps_valid = True
-    num_aps_outliers = 0
+    aps_outlier = np.zeros((num_points,), dtype=np.bool_)
     if apply_aps_filtering:
         unw_res = unwrapInSpace(wr_res)
         aps_input = unw_res + recent  # deviation from the linear model like in the filtering step
@@ -283,7 +335,7 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
             aps_input += linear - aps_first
         mask = selectApsPoints(values=aps_input, coord_utm=coord_utm, mask_stable=mask_stable, valid=valid,
                                max_deviation=aps_max_deviation)
-        num_aps_outliers = int(np.sum(mask_stable & valid & ~mask))
+        aps_outlier = mask_stable & valid & ~mask
         aps_input = aps_input[mask]
         aps_input = (aps_input - np.median(aps_input))[:, np.newaxis].astype(np.float32)
 
@@ -310,7 +362,7 @@ def estimateNewImage(*, phase: np.ndarray, phase_ts: np.ndarray, aps_first: np.n
         mask = mask_ref
     phase_new -= np.mean(phase_new[mask])
     return (phase_new.astype(np.float32), aps_new.astype(np.float32), residual.astype(np.float32), flag, aps_valid,
-            num_aps_outliers)
+            aps_outlier)
 
 
 def selectPhaseLinkingPoints(*, config, path: str, point_id: np.ndarray):
@@ -606,6 +658,12 @@ class IncrementalUpdate:
         if date < net.dates[-1]:
             raise ValueError(f"{date} is older than the latest image {net.dates[-1]}. Run the full processing instead.")
 
+        if "aps_outlier" not in state:
+            state["aps_outlier"] = checkPreviousImages(
+                phase=point_obj.phase + state["aps"] - state["aps"][:, :1], tbase=net.tbase, pbase=net.pbase,
+                coord_utm=point_obj.coord_utm, mask_stable=state["mask_stable"], max_deviation=self.aps_max_deviation)
+        mask_aps = state["mask_stable"] & ~findDegradedPoints(outlier=state["aps_outlier"])
+
         tbase_new, pbase_new = self.computeNewBaselines(date=date, ifg_net_obj=net)
         phase, anchor_coherence, anchors = self.readObservations(date=date, point_obj=point_obj, state=state)
         report = dict(date=date, base_id=self.base_id, num_points=int(point_obj.num_points),
@@ -615,10 +673,10 @@ class IncrementalUpdate:
         if report["invalid_fraction"] > self.max_invalid_fraction:
             self.reject(report=report, reasons=[f"{report['invalid_fraction']:.1%} of the points have no data"])
 
-        phase_new, aps_new, residual, flag, aps_valid, num_aps_outliers = estimateNewImage(
+        phase_new, aps_new, residual, flag, aps_valid, aps_outlier = estimateNewImage(
             phase=phase, phase_ts=point_obj.phase, aps_first=state["aps"][:, 0], tbase=net.tbase, pbase=net.pbase,
             tbase_new=tbase_new, pbase_new=pbase_new, arcs=getDelaunayArcs(coord_xy=point_obj.coord_xy),
-            coord_utm=point_obj.coord_utm, mask_stable=state["mask_stable"], mask_ref=state["mask_ref"],
+            coord_utm=point_obj.coord_utm, mask_stable=mask_aps, mask_ref=state["mask_ref"],
             apply_aps_filtering=self.config.filtering.apply_aps_filtering,
             use_moving_points=self.config.filtering.use_moving_points,
             interpolation_method=self.config.filtering.interpolation_method,
@@ -630,7 +688,11 @@ class IncrementalUpdate:
         valid = flag & FLAG_NO_DATA == 0
         report.update(noise=nmad(residual[valid]), jump_fraction=float(np.mean(flag & FLAG_JUMP > 0)),
                       anchor_fraction=float(np.mean(flag & FLAG_ANCHOR > 0)), aps_std=float(np.std(aps_new)),
-                      num_aps_points=int(np.sum(state["mask_stable"])), num_aps_outliers=num_aps_outliers)
+                      num_aps_points=int(np.sum(mask_aps)), num_aps_outliers=int(np.sum(aps_outlier)),
+                      num_aps_degraded=int(np.sum(state["mask_stable"] & ~mask_aps)))
+        if report["num_aps_points"] < 0.7 * np.sum(state["mask_stable"]):
+            self.logger.warning(msg=f"Only {report['num_aps_points']} of {np.sum(state['mask_stable'])} stable points "
+                                    f"are left for the estimation of the APS. Run the full processing.")
         reasons = list()
         if report["noise"] > self.max_noise:
             reasons.append(f"noise of {report['noise']:.2f} rad")
@@ -654,6 +716,7 @@ class IncrementalUpdate:
         state["aps"] = np.column_stack([state["aps"], aps_new])
         state["flag"] = np.column_stack([state["flag"], flag])
         state["residual"] = np.column_stack([state["residual"], residual])
+        state["aps_outlier"] = np.column_stack([state["aps_outlier"], aps_outlier])
 
         report["seconds"] = round(time.time() - start_time, 1)
         self.writeProduct(point_obj=point_obj, state=state, report=report)
@@ -693,7 +756,7 @@ class IncrementalUpdate:
 
         with h5py.File(join(tmp_path, "update_state.h5"), 'w') as f:
             f.attrs["num_base_images"] = state["num_base_images"]
-            for key in ("mask_stable", "mask_ref", "mask_pl", "flag", "residual"):
+            for key in ("mask_stable", "mask_ref", "mask_pl", "flag", "residual", "aps_outlier"):
                 f.create_dataset(key, data=state[key])
         with open(join(tmp_path, "report.json"), 'w') as f:
             json.dump(report, f, indent=2)

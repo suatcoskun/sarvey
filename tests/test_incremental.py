@@ -45,7 +45,8 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 from sarvey.ifg_network import IfgNetwork, SmallTemporalBaselinesNetwork
-from sarvey.incremental import FLAG_JUMP, FLAG_NO_DATA, IncrementalUpdate, selectReferencePoints
+from sarvey.incremental import FLAG_JUMP, FLAG_NO_DATA, IncrementalUpdate, findDegradedPoints, \
+    selectReferencePoints
 
 WAVELENGTH = 0.0555
 FACTOR = 4 * np.pi / WAVELENGTH
@@ -217,8 +218,25 @@ class TestIncremental(unittest.TestCase):
             assert len(accepted) == NUM_NEW
             error = np.stack([self.getError(ts, NUM_BASE + i) for i in range(NUM_NEW)])
             bias[max_deviation] = abs(error[:, near].mean())
-        assert accepted[-1]["num_aps_outliers"] >= 3
+        # excluded in the first two images, and not used anymore afterwards
+        assert accepted[0]["num_aps_outliers"] >= 3 and accepted[2]["num_aps_degraded"] >= 3
         assert bias[2.5] < 0.1 and bias[2.5] < 0.5 * bias[0]
+
+    def testDegradedInHistory(self):
+        """Stable points which degraded at the end of the finished processing are not used for new images."""
+        self.ts[self.stable[7], -4:] += 1.5
+        self.writeTimeSeries()
+        accepted = self.update()[2]
+        assert accepted[0]["num_aps_degraded"] >= 1
+        with h5py.File(join(self.out, "update", "latest", "update_state.h5"), 'r') as f:
+            degraded = findDegradedPoints(outlier=f["aps_outlier"][:, :10])
+        assert degraded[self.stable[7]] and degraded.sum() < 5
+
+    def testFindDegradedPoints(self):
+        """Two out of three consecutive images."""
+        outlier = np.array([[0, 1, 0, 0, 1], [0, 1, 0, 1, 0], [1, 1, 0, 0, 0], [0, 0, 0, 0, 1], [0, 0, 0, 1, 1]]) > 0
+        np.testing.assert_array_equal(findDegradedPoints(outlier=outlier), [False, True, True, False, True])
+        assert not findDegradedPoints(outlier=outlier[:, :1]).any()
 
     def testJumpInHistory(self):
         """Points with an unwrapping error in the past stay on their level."""

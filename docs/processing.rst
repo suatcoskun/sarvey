@@ -344,7 +344,7 @@ For each new image, the following steps are applied:
 
 1. The phase is connected to the time series by phase differences to the latest images (**--num_anchors**) of the same input stack. Hence, `slcStack.h5` and `phase_series.h5` may contain only a few images, but at least one image must already be part of the time series. The perpendicular baselines are adjusted to the existing network.
 2. The displacement predicted from velocity, DEM error and the median deviation of the latest five images is subtracted. The residuals are unwrapped in space.
-3. The APS is interpolated from the stable first-order points selected in step 3, and subtracted. Stable points which deviate from the median of their neighbours in the new image are excluded (**--aps_max_deviation**). The remaining residuals are unwrapped in space again.
+3. The APS is interpolated from the stable first-order points selected in step 3, and subtracted. Stable points which deviate from the median of their neighbours in the new image are excluded (**--aps_max_deviation**). A stable point excluded in two out of three consecutive images is not used anymore until the next full processing. The latest ten images of the finished processing are checked in the same way. The remaining residuals are unwrapped in space again.
 4. The spatial reference is the same set of points as in step 4.
 
 The image is rejected if the residuals are too noisy, if too many points differ by more than half a cycle from the prediction, if too many points have no data, or if the APS estimation failed.
