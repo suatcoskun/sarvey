@@ -84,6 +84,7 @@ setup(
             'sarvey=sarvey.sarvey_mti:main',
             'sarvey_plot=sarvey.sarvey_plot:main',
             'sarvey_export=sarvey.sarvey_export:main',
+            'sarvey_update=sarvey.sarvey_update:main',
             'sarvey_mask=sarvey.sarvey_mask:main',
             'sarvey_osm=sarvey.sarvey_osm:main',
         ],

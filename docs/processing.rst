@@ -330,6 +330,34 @@ For this purpose, the pixels are selected without gridding (set **preparation:gr
 Since the densification step is not performed, you should reduce the coherence threshold (**consistency_check:coherence_p1**) to select the desired number of points.
 
 
+Appending new acquisitions
+--------------------------
+After steps 0 to 4 are finished, new acquisitions can be appended with `sarvey_update`:
+
+.. code-block:: bash
+
+    sarvey_update -f config.json                    # append all images newer than the time series
+    sarvey_update -f config.json -d 2026-12-14 --slc_stack new/slcStack.h5 --phase_series new/phase_series.h5
+
+The set of points and all previous values of the time series are kept.
+For each new image, the following steps are applied:
+
+1. The phase is connected to the time series by phase differences to the latest images (**--num_anchors**) of the same input stack. Hence, `slcStack.h5` and `phase_series.h5` may contain only a few images, but at least one image must already be part of the time series. The perpendicular baselines are adjusted to the existing network.
+2. The displacement predicted from velocity, DEM error and the median deviation of the latest five images is subtracted. The residuals are unwrapped in space.
+3. The APS is interpolated from the stable first-order points selected in step 3, and subtracted. The remaining residuals are unwrapped in space again.
+4. The spatial reference is the same set of points as in step 4.
+
+The image is rejected if the residuals are too noisy, if too many points differ by more than half a cycle from the prediction, if too many points have no data, or if the APS estimation failed.
+
+Each accepted image creates the directory `update/<date>_<id>` in the output path. It contains the complete time series, and can be opened with `sarvey_plot` and `sarvey_export`.
+The results of steps 0 to 4 are not modified, and `update/latest` links to the latest accepted product.
+The `<id>` identifies the results of steps 0 to 4. After running these steps again, the update starts from the new results.
+`update_state.h5` contains a quality flag for each point and appended image (sum of 1: difference to the prediction larger than half a cycle, 2: no data, prediction is stored, 4: contradicting phase differences to the latest images).
+
+Points which become coherent later are not added, and a displacement of more than a quarter of the wavelength between two images relative to the surrounding points cannot be resolved.
+Therefore, run the full processing in regular intervals, e.g. after 15 new images.
+
+
 Literature
 ----------
 

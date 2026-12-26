@@ -7,6 +7,7 @@ Future version (released soon)
 ------------------------------
 
 * Create the background map and coordinates file each run of step 0.
+* Add sarvey_update to append new acquisitions to finished results.
 
 1.1.0 (2024-11-06)
 ------------------

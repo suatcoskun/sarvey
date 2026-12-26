@@ -29,6 +29,10 @@ The following command-line tools are available and can be run directly in the te
 `sarvey_export`
     A tool to export the results from `sarvey` processing to shapefile or geopackage.
 
+`sarvey_update`
+    A tool to append new acquisitions to finished `sarvey` results without reprocessing the stack.
+    A detailed description is given `here <processing.html#appending-new-acquisitions>`_.
+
 `sarvey_mask`
     A tool to create a mask from shapefile containing the area of interest, which can be used in `sarvey` processing.
     The tool reads from an input file, which is a shapefile or geopackage containing the geographic data.
